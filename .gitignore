@@ -30,3 +30,6 @@ Thumbs.db
 # Agent scratch
 .agent/
 scratch/
+
+# Local cargo overrides (path deps to sibling checkouts)
+.cargo/config.toml
