@@ -93,5 +93,4 @@ mod tests {
         let err = unsupported("inspect", &PathBuf::from("/definitely/not/here.dpk")).unwrap_err();
         assert!(format!("{err}").contains("does not exist"));
     }
-
 }
