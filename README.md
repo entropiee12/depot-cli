@@ -21,3 +21,7 @@ The final CLI surface is subject to human review.
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
