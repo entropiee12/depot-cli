@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! End-to-end lifecycle tests integrating:
+//!   depot-sdk (Apache-2.0) -> depot-format (Apache-2.0) -> libdepot (GPL-3.0-or-later) -> depot-cli (GPL-3.0-or-later)
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use chrono::{Duration, Utc};
+use depot_core::manifest::Architecture;
+use depot_engine::abi::Arch;
+use depot_engine::db::{TransactionKind, TransactionRecord, TransactionState};
+use depot_engine::ffi::EngineHandle;
+use depot_engine::resolver::{resolve, DependencySpec, PackageCandidate, ResolveOptions};
+use depot_engine::trust::VerifiedRepository;
+use depot_engine::tx::{JournalAction, PackageFileEntry, PackagePayload, TransactionManager};
+use depot_sdk::tuf::{sign_repository, SignRepoOptions, SigningKeyFile};
+use depot_sdk::{
+    generate_repo_index, init_package, pack_package_default, IndexOptions, InitOptions,
+};
+use semver::{Version, VersionReq};
+use tempfile::tempdir;
+use url::Url;
+
+fn depot_cmd(root: &Path, args: &[&str]) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_depot");
+    Command::new(bin)
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn build_signed_repo(
+    repo_dir: &Path,
+    version: &str,
+    bin_bytes: &[u8],
+    cfg_bytes: &[u8],
+    key: &SigningKeyFile,
+    meta_version: u64,
+    expires_days: i64,
+) -> (String, std::path::PathBuf) {
+    let build_tmp = tempdir().unwrap();
+    let pkg_dir = build_tmp.path().join("app");
+    init_package(
+        &pkg_dir,
+        &InitOptions {
+            id: "org.example.app".to_string(),
+            name: "Example App".to_string(),
+            version: version.to_string(),
+            description: "End-to-end test app".to_string(),
+            license: Some("Apache-2.0".to_string()),
+            category: Some("utilities".to_string()),
+            tags: vec!["e2e".to_string()],
+            architectures: vec![Architecture::Arm64, Architecture::X86_64],
+            android_min: Some(34),
+            abi: None,
+            optional_deps: Vec::new(),
+            config_files: vec!["etc/app.conf".to_string()],
+        },
+    )
+    .unwrap();
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+    fs::write(pkg_dir.join("bin/app"), bin_bytes).unwrap();
+    fs::write(pkg_dir.join("etc/app.conf"), cfg_bytes).unwrap();
+
+    fs::create_dir_all(repo_dir).unwrap();
+    let filename = format!("org.example.app-{version}.dpk");
+    let dpk_path = repo_dir.join(&filename);
+    let pack1 = pack_package_default(&pkg_dir, &dpk_path).unwrap();
+
+    // Determinism check: second pack in separate dir yields identical SHA-256.
+    let dpk_check = build_tmp.path().join("rebuild.dpk");
+    let pack2 = pack_package_default(&pkg_dir, &dpk_check).unwrap();
+    assert_eq!(pack1.sha256, pack2.sha256, "pack must be deterministic");
+
+    // Generate index.json matching the repository contents.
+    let index = generate_repo_index(repo_dir, &IndexOptions::default()).unwrap();
+    fs::write(repo_dir.join("index.json"), index.to_json_pretty().unwrap()).unwrap();
+
+    // Sign TUF 1.0 metadata via depot-sdk.
+    let meta_dir = repo_dir.join("metadata");
+    let mut opts = SignRepoOptions::with_expiry_days(&meta_dir, meta_version, expires_days);
+    opts.expires_at = Utc::now() + Duration::days(expires_days);
+    sign_repository(&index, key, &opts).unwrap();
+
+    (pack1.sha256, dpk_path)
+}
+
+#[test]
+fn full_13_step_e2e_lifecycle_with_tuf_and_recovery() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("isolated-root");
+    let repo_dir = tmp.path().join("repo");
+    let key = SigningKeyFile::generate();
+
+    // Steps 1-3: init -> deterministic pack -> index -> TUF sign (v1.0.0)
+    let (_sha_v1, _dpk_v1) = build_signed_repo(
+        &repo_dir,
+        "1.0.0",
+        b"app-v1",
+        b"mode=default\n",
+        &key,
+        1,
+        30,
+    );
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+    let trusted_root = repo_dir.join("metadata/1.root.json");
+
+    // Step 4-5: add repo with trusted TUF root, sync via tough 0.24, verify metadata
+    let out = depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "official",
+            repo_url.as_str(),
+            "--priority",
+            "10",
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = depot_cmd(&root, &["sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Step 6: PubGrub resolve check
+    let candidates = vec![
+        PackageCandidate {
+            id: "org.example.app".to_string(),
+            version: Version::parse("1.0.0").unwrap(),
+            repo_id: "official".to_string(),
+            repo_priority: 10,
+            provides: Vec::new(),
+            replaces: Vec::new(),
+            conflicts: Vec::new(),
+            dependencies: vec![DependencySpec {
+                package_id: "org.example.lib".to_string(),
+                version_req: VersionReq::parse("^1.0").unwrap(),
+                optional: false,
+            }],
+            architectures: Vec::new(),
+            abi_requires: Vec::new(),
+        },
+        PackageCandidate {
+            id: "org.example.lib".to_string(),
+            version: Version::parse("1.2.0").unwrap(),
+            repo_id: "official".to_string(),
+            repo_priority: 10,
+            provides: Vec::new(),
+            replaces: Vec::new(),
+            conflicts: Vec::new(),
+            dependencies: Vec::new(),
+            architectures: Vec::new(),
+            abi_requires: Vec::new(),
+        },
+    ];
+    let resolved = resolve(
+        &candidates,
+        &[(
+            "org.example.app".to_string(),
+            VersionReq::parse("^1.0").unwrap(),
+        )],
+        &ResolveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(resolved.len(), 2);
+
+    // Step 7-8: install into isolated root & verify files + ownership + SQLite integrity
+    let out = depot_cmd(&root, &["install", "org.example.app"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"app-v1");
+
+    let out = depot_cmd(&root, &["verify"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Steps 9-10: modify user config, publish signed v1.1.0, test hold/unhold, upgrade & preserve config
+    fs::write(root.join("etc/app.conf"), b"mode=user-custom\n").unwrap();
+    fs::remove_file(repo_dir.join("org.example.app-1.0.0.dpk")).unwrap();
+    build_signed_repo(
+        &repo_dir,
+        "1.1.0",
+        b"app-v2",
+        b"mode=v2-default\n",
+        &key,
+        2,
+        30,
+    );
+
+    // Hold prevents upgrade
+    let out = depot_cmd(&root, &["hold", "org.example.app", "--reason", "pin"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = depot_cmd(&root, &["sync"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = depot_cmd(&root, &["upgrade", "org.example.app"]);
+    assert!(!out.status.success(), "held package upgrade must fail");
+
+    // Unhold and upgrade -> config preserved
+    let out = depot_cmd(&root, &["unhold", "org.example.app"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = depot_cmd(&root, &["upgrade", "org.example.app"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"app-v2");
+    assert_eq!(
+        fs::read(root.join("etc/app.conf")).unwrap(),
+        b"mode=user-custom\n"
+    );
+
+    // Steps 11-12: simulate interrupted transaction and recover via `depot recover`
+    let tx_id = "sim-interrupted-1".to_string();
+    {
+        let mgr = TransactionManager::open(&root).unwrap();
+        let backup_file = root.join(".depot/backup").join(&tx_id).join("bin/app");
+        fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
+        fs::write(&backup_file, b"app-v2").unwrap();
+        fs::write(root.join("bin/app"), b"partial-corrupt").unwrap();
+        let journal = serde_json::to_string(&vec![JournalAction {
+            rel_path: "bin/app".to_string(),
+            had_backup: true,
+        }])
+        .unwrap();
+        let now = Utc::now().to_rfc3339();
+        let staging_dir = root.join(".depot/staging").join(&tx_id);
+        let backup_dir = root.join(".depot/backup").join(&tx_id);
+        mgr.db()
+            .insert_transaction(&TransactionRecord {
+                id: tx_id.clone(),
+                kind: TransactionKind::Upgrade,
+                package_id: "org.example.app".to_string(),
+                from_version: Some("1.1.0".to_string()),
+                to_version: Some("1.2.0".to_string()),
+                state: TransactionState::Applying,
+                staging_dir: staging_dir.display().to_string(),
+                backup_dir: backup_dir.display().to_string(),
+                journal_json: journal,
+                started_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+    }
+    let out = depot_cmd(&root, &["recover"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"app-v2");
+
+    // Step 13: remove package (config preserved by default)
+    let out = depot_cmd(&root, &["remove", "org.example.app"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!root.join("bin/app").exists());
+    assert!(root.join("etc/app.conf").exists());
+
+    // Final SQLite integrity check
+    let engine = EngineHandle::open(&root, Arch::X86_64).unwrap();
+    engine.integrity_check().unwrap();
+}
+
+#[test]
+fn negative_tampered_tuf_signature_rejected() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let root = tmp.path().join("root");
+    let key = SigningKeyFile::generate();
+
+    build_signed_repo(&repo_dir, "1.0.0", b"ok", b"cfg\n", &key, 1, 30);
+
+    // Tamper with targets.json after signing
+    let targets_path = repo_dir.join("metadata/targets.json");
+    let mut raw = fs::read_to_string(&targets_path).unwrap();
+    raw = raw.replace("1.0.0", "9.9.9");
+    fs::write(&targets_path, raw).unwrap();
+
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+    let trusted_root = repo_dir.join("metadata/1.root.json");
+    let out = depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "tampered",
+            repo_url.as_str(),
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = depot_cmd(&root, &["update"]);
+    assert!(!out.status.success(), "tampered TUF metadata must fail");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("TUF verification failed"));
+}
+
+#[test]
+fn negative_expired_tuf_metadata_rejected() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let key = SigningKeyFile::generate();
+
+    // Expired yesterday
+    build_signed_repo(&repo_dir, "1.0.0", b"ok", b"cfg\n", &key, 1, -1);
+
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+    let metadata_url = Url::parse(&format!(
+        "{}/metadata/",
+        repo_url.as_str().trim_end_matches('/')
+    ))
+    .unwrap();
+    let targets_url = Url::parse(&format!("{}/", repo_url.as_str().trim_end_matches('/'))).unwrap();
+    let trusted_root = fs::read(repo_dir.join("metadata/1.root.json")).unwrap();
+    let ds = tmp.path().join("ds");
+    let err =
+        VerifiedRepository::load_blocking("expired", metadata_url, targets_url, &trusted_root, &ds)
+            .unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn negative_http_downgrade_rejected() {
+    let tmp = tempdir().unwrap();
+    let out = depot_cmd(
+        tmp.path(),
+        &["repo", "add", "insecure", "http://example.org/depot"],
+    );
+    assert!(!out.status.success(), "http:// repo URL must be rejected");
+}
+
+#[test]
+fn negative_corrupt_dpk_and_ownership_conflict_rejected() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+
+    // Corrupt .dpk archive
+    let bad_dpk = tmp.path().join("bad.dpk");
+    fs::write(&bad_dpk, b"not-a-valid-zstd-tar-archive").unwrap();
+    let out = depot_cmd(&root, &["install", bad_dpk.to_str().unwrap()]);
+    assert!(!out.status.success());
+
+    // Ownership conflict between two packages
+    let mut mgr = TransactionManager::open(&root).unwrap();
+    let pkg_a = PackagePayload {
+        id: "org.example.a".to_string(),
+        name: "A".to_string(),
+        version: "1.0.0".to_string(),
+        primary_category: "utilities".to_string(),
+        tags: Vec::new(),
+        repo_id: "local".to_string(),
+        abi_name: None,
+        abi_version: None,
+        files: vec![PackageFileEntry {
+            rel_path: "bin/shared".to_string(),
+            contents: b"from-a".to_vec(),
+            is_config: false,
+            config_policy: None,
+        }],
+    };
+    let pkg_b = PackagePayload {
+        id: "org.example.b".to_string(),
+        name: "B".to_string(),
+        version: "1.0.0".to_string(),
+        primary_category: "utilities".to_string(),
+        tags: Vec::new(),
+        repo_id: "local".to_string(),
+        abi_name: None,
+        abi_version: None,
+        files: vec![PackageFileEntry {
+            rel_path: "bin/shared".to_string(),
+            contents: b"from-b".to_vec(),
+            is_config: false,
+            config_policy: None,
+        }],
+    };
+    mgr.install(&pkg_a).unwrap();
+    let err = mgr.install(&pkg_b).unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("ownership") || err.to_string().contains("owned")
+    );
+
+    // Incompatible dependency resolution
+    let incompatible = vec![PackageCandidate {
+        id: "org.example.app".to_string(),
+        version: Version::parse("1.0.0").unwrap(),
+        repo_id: "local".to_string(),
+        repo_priority: 0,
+        provides: Vec::new(),
+        replaces: Vec::new(),
+        conflicts: Vec::new(),
+        dependencies: vec![DependencySpec {
+            package_id: "org.example.missing".to_string(),
+            version_req: VersionReq::parse("^9.0").unwrap(),
+            optional: false,
+        }],
+        architectures: Vec::new(),
+        abi_requires: Vec::new(),
+    }];
+    let res = resolve(
+        &incompatible,
+        &[(
+            "org.example.app".to_string(),
+            VersionReq::parse("^1.0").unwrap(),
+        )],
+        &ResolveOptions::default(),
+    );
+    assert!(res.is_err());
+}

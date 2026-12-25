@@ -14,12 +14,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-depot-core = { git = "https://github.com/entropiee12/libdepot.git", rev = "a440d18", package = "depot-core" }
-depot-engine = { git = "https://github.com/entropiee12/libdepot.git", rev = "a440d18", package = "depot-engine" }
+depot-core = { git = "https://github.com/entropiee12/libdepot.git", rev = "d6a790c876d01b67a9ce18ee5d2ad35fc6fc834b", package = "depot-core" }
+depot-engine = { git = "https://github.com/entropiee12/libdepot.git", rev = "d6a790c876d01b67a9ce18ee5d2ad35fc6fc834b", package = "depot-engine" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 
 [dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+depot-sdk = { git = "https://github.com/entropiee12/depot-sdk.git", rev = "bc2bc74173e52f6f5c49f34033d9e83d9450d4df" }
 tempfile = "3"

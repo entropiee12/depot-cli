@@ -10,12 +10,14 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use depot_core::archive::{extract_to_dir, Limits, MANIFEST_FILE_NAME};
-use depot_core::digest::{sha256_file, verify_sha256_reader};
+use depot_core::digest::verify_sha256_reader;
 use depot_core::manifest::Manifest;
+use depot_engine::abi::Arch;
 use depot_engine::db::{ConfigPolicy, InstalledPackage};
+use depot_engine::ffi::EngineHandle;
 use depot_engine::repo::{select_preferred_index, RepoCandidate, RepoConfig, RepoSet};
-use depot_engine::trust::compute_sha256;
-use depot_engine::tx::{PackageFileEntry, PackagePayload, TransactionManager};
+use depot_engine::trust::{compute_sha256, validate_repo_url, VerifiedRepository};
+use depot_engine::tx::{PackageFileEntry, PackagePayload};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -64,7 +66,8 @@ impl From<PolicyArg> for ConfigPolicy {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Refresh package metadata from enabled repositories.
+    /// Refresh package metadata from enabled repositories (TUF-verified when root is configured).
+    #[command(alias = "sync")]
     Update,
     /// Search available packages in cached repository metadata.
     Search {
@@ -97,9 +100,24 @@ enum Commands {
         #[arg(long, value_enum)]
         config_policy: Option<PolicyArg>,
     },
+    /// Pin an installed package at its current version to prevent upgrades.
+    Hold {
+        /// Package identifier.
+        id: String,
+        /// Optional human-readable reason for the hold.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Release a hold on an installed package.
+    Unhold {
+        /// Package identifier.
+        id: String,
+    },
+    /// Recover any interrupted filesystem transactions.
+    Recover,
     /// List installed packages.
     List,
-    /// Recover interrupted transactions and verify installed file digests.
+    /// Recover interrupted transactions, run SQLite integrity check, and verify file digests.
     Verify,
     /// Manage configured package repositories.
     Repo {
@@ -124,6 +142,9 @@ enum RepoCommands {
         /// Add repository in disabled state.
         #[arg(long)]
         disabled: bool,
+        /// Optional path to a trusted TUF root.json file for this repository.
+        #[arg(long)]
+        trusted_root: Option<PathBuf>,
     },
     /// Remove a configured repository by ID.
     Remove {
@@ -174,12 +195,28 @@ struct CachedCatalog {
     packages: Vec<CachedPackage>,
 }
 
+fn host_arch() -> Arch {
+    if cfg!(target_arch = "aarch64") {
+        Arch::Arm64
+    } else {
+        Arch::X86_64
+    }
+}
+
 fn state_dir(root: &Path) -> PathBuf {
     root.join(".depot")
 }
 
 fn repos_file(root: &Path) -> PathBuf {
     state_dir(root).join("repos.json")
+}
+
+fn trusted_roots_dir(root: &Path) -> PathBuf {
+    state_dir(root).join("trusted-roots")
+}
+
+fn trusted_root_path(root: &Path, repo_id: &str) -> PathBuf {
+    trusted_roots_dir(root).join(format!("{repo_id}.root.json"))
 }
 
 fn catalog_file(root: &Path) -> PathBuf {
@@ -266,12 +303,12 @@ fn load_dpk_payload(dpk_path: &Path, repo_id: &str) -> Result<PackagePayload> {
         .with_context(|| format!("failed to extract {}", dpk_path.display()))?;
     let manifest: Manifest = inspection.manifest;
 
-    let mut config_policies: HashMap<String, ConfigPolicy> = HashMap::new();
+    let mut config_policies: HashMap<String, Option<ConfigPolicy>> = HashMap::new();
     for cfg in &manifest.config_files {
         let policy = if cfg.preserve {
-            ConfigPolicy::Preserve
+            Some(ConfigPolicy::Preserve)
         } else {
-            ConfigPolicy::Replace
+            Some(ConfigPolicy::Replace)
         };
         config_policies.insert(cfg.path.clone(), policy);
     }
@@ -319,7 +356,7 @@ impl Drop for TempDirGuard {
 fn collect_files(
     base: &Path,
     dir: &Path,
-    config_policies: &HashMap<String, ConfigPolicy>,
+    config_policies: &HashMap<String, Option<ConfigPolicy>>,
     out: &mut Vec<PackageFileEntry>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
@@ -340,7 +377,7 @@ fn collect_files(
                 fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
             let (is_config, config_policy) = match config_policies.get(&rel) {
                 Some(&policy) => (true, policy),
-                None => (false, ConfigPolicy::Preserve),
+                None => (false, None),
             };
             out.push(PackageFileEntry {
                 rel_path: rel,
@@ -356,9 +393,10 @@ fn collect_files(
 fn resolve_cached_dpk_path(pkg: &CachedPackage) -> Result<PathBuf> {
     let base_url =
         Url::parse(&pkg.repo_url).with_context(|| format!("invalid repo URL: {}", pkg.repo_url))?;
+    validate_repo_url(&pkg.repo_id, &base_url)?;
     if base_url.scheme() != "file" {
         bail!(
-            "remote download for scheme '{}' is not enabled in this offline CLI build",
+            "remote download for scheme '{}' requires TUF verified transport",
             base_url.scheme()
         );
     }
@@ -421,9 +459,11 @@ fn run(cli: Cli) -> Result<()> {
                 url,
                 priority,
                 disabled,
+                trusted_root,
             } => {
                 let parsed_url =
                     Url::parse(&url).with_context(|| format!("invalid URL '{url}'"))?;
+                validate_repo_url(&id, &parsed_url)?;
                 let cfg = RepoConfig {
                     id: id.clone(),
                     url: parsed_url,
@@ -435,6 +475,19 @@ fn run(cli: Cli) -> Result<()> {
                 let mut repos = load_repos(root)?;
                 repos.push(cfg);
                 save_repos(root, &repos)?;
+                if let Some(root_src) = trusted_root {
+                    let dest = trusted_root_path(root, &id);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&root_src, &dest).with_context(|| {
+                        format!(
+                            "failed to copy trusted root {} to {}",
+                            root_src.display(),
+                            dest.display()
+                        )
+                    })?;
+                }
                 if cli.json {
                     println!(
                         "{}",
@@ -453,6 +506,10 @@ fn run(cli: Cli) -> Result<()> {
                     bail!("repository '{id}' not found");
                 }
                 save_repos(root, &repos)?;
+                let root_file = trusted_root_path(root, &id);
+                if root_file.exists() {
+                    let _ = fs::remove_file(root_file);
+                }
                 if cli.json {
                     println!("{}", serde_json::json!({ "removed": id }));
                 } else {
@@ -462,13 +519,33 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Commands::Update => {
+            let engine = EngineHandle::open(root, host_arch())?;
             let repos = load_repos(root)?;
             let set = RepoSet::new(repos)?;
             let mut catalog = CachedCatalog::default();
             for repo in set.enabled_by_priority() {
+                validate_repo_url(&repo.id, &repo.url)?;
+                let root_file = trusted_root_path(root, &repo.id);
+                if root_file.is_file() {
+                    let trusted_root = fs::read(&root_file).with_context(|| {
+                        format!("failed to read trusted root {}", root_file.display())
+                    })?;
+                    let base = repo.url.as_str().trim_end_matches('/');
+                    let metadata_url = Url::parse(&format!("{base}/metadata/"))?;
+                    let targets_url = Url::parse(&format!("{base}/"))?;
+                    let datastore = engine.repo_datastore_dir(&repo.id);
+                    let _verified = VerifiedRepository::load_blocking(
+                        &repo.id,
+                        metadata_url,
+                        targets_url,
+                        &trusted_root,
+                        &datastore,
+                    )
+                    .with_context(|| format!("TUF verification failed for '{}'", repo.id))?;
+                }
                 if repo.url.scheme() != "file" {
                     bail!(
-                        "repository '{}' uses '{}' URL; remote HTTP sync is not available in this build",
+                        "repository '{}' uses '{}'; remote index sync requires file:// or configured TUF index",
                         repo.id,
                         repo.url.scheme()
                     );
@@ -542,8 +619,10 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Info { id } => {
-            let mgr = TransactionManager::open(root)?;
-            let installed: Option<InstalledPackage> = mgr.db().get_package(&id)?;
+            let engine = EngineHandle::open(root, host_arch())?;
+            let installed: Option<InstalledPackage> = engine.get_installed(&id)?;
+            let holds = engine.list_holds()?;
+            let is_held = holds.iter().any(|h| h.package_id == id);
             let catalog = load_catalog(root)?;
             let available = select_best_cached(&catalog, &id);
             if installed.is_none() && available.is_none() {
@@ -552,6 +631,7 @@ fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 let payload = serde_json::json!({
                     "id": id,
+                    "held": is_held,
                     "installed": installed.as_ref().map(|p| serde_json::json!({
                         "version": p.version,
                         "repo_id": p.repo_id,
@@ -565,7 +645,8 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("Package: {id}");
                 if let Some(p) = installed {
-                    println!("Installed: {} (from {})", p.version, p.repo_id);
+                    let hold_suffix = if is_held { " [HELD]" } else { "" };
+                    println!("Installed: {} (from {}){hold_suffix}", p.version, p.repo_id);
                     println!("Category: {}", p.primary_category);
                     if !p.tags.is_empty() {
                         println!("Tags: {}", p.tags.join(", "));
@@ -581,7 +662,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Install { target } => {
-            let mut mgr = TransactionManager::open(root)?;
+            let mut engine = EngineHandle::open(root, host_arch())?;
             let target_path = PathBuf::from(&target);
             let payload = if target_path.is_file() {
                 load_dpk_payload(&target_path, "local")?
@@ -593,7 +674,7 @@ fn run(cli: Cli) -> Result<()> {
                 let dpk_path = resolve_cached_dpk_path(pkg)?;
                 load_dpk_payload(&dpk_path, &pkg.repo_id)?
             };
-            let summary = mgr.install(&payload)?;
+            let summary = engine.install(&payload)?;
             if cli.json {
                 println!(
                     "{}",
@@ -613,16 +694,17 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Upgrade { id, config_policy } => {
-            let mut mgr = TransactionManager::open(root)?;
+            let mut engine = EngineHandle::open(root, host_arch())?;
             let catalog = load_catalog(root)?;
             let override_policy = config_policy.map(Into::into);
+            let installed_list = engine.list_installed()?;
             let targets: Vec<String> = match id {
                 Some(pkg_id) => vec![pkg_id],
-                None => mgr.db().list_package_ids()?,
+                None => installed_list.into_iter().map(|p| p.id).collect(),
             };
             let mut upgraded = Vec::new();
             for pkg_id in targets {
-                let Some(installed) = mgr.db().get_package(&pkg_id)? else {
+                let Some(installed) = engine.get_installed(&pkg_id)? else {
                     bail!("package '{pkg_id}' is not installed");
                 };
                 let Some(candidate) = select_best_cached(&catalog, &pkg_id) else {
@@ -635,7 +717,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 let dpk_path = resolve_cached_dpk_path(candidate)?;
                 let payload = load_dpk_payload(&dpk_path, &candidate.repo_id)?;
-                let summary = mgr.upgrade(&payload, override_policy)?;
+                let summary = engine.upgrade(&payload, override_policy)?;
                 upgraded.push(serde_json::json!({
                     "package_id": summary.package_id,
                     "from": installed.version,
@@ -662,8 +744,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Remove { id, config_policy } => {
-            let mut mgr = TransactionManager::open(root)?;
-            let summary = mgr.remove(&id, config_policy.map(Into::into))?;
+            let mut engine = EngineHandle::open(root, host_arch())?;
+            let summary = engine.remove(&id, config_policy.map(Into::into))?;
             if cli.json {
                 println!(
                     "{}",
@@ -684,53 +766,75 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::List => {
-            let mgr = TransactionManager::open(root)?;
-            let ids = mgr.db().list_package_ids()?;
-            let mut packages = Vec::new();
-            for id in ids {
-                if let Some(pkg) = mgr.db().get_package(&id)? {
-                    packages.push(pkg);
-                }
+        Commands::Hold { id, reason } => {
+            let engine = EngineHandle::open(root, host_arch())?;
+            engine.hold(&id, reason.as_deref())?;
+            if cli.json {
+                println!("{}", serde_json::json!({ "held": id, "reason": reason }));
+            } else {
+                println!("Placed hold on '{id}'.");
+            }
+            Ok(())
+        }
+        Commands::Unhold { id } => {
+            let engine = EngineHandle::open(root, host_arch())?;
+            let removed = engine.unhold(&id)?;
+            if !removed {
+                bail!("package '{id}' is not held");
             }
             if cli.json {
-                let out: Vec<_> = packages
-                    .iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "version": p.version,
-                            "repo_id": p.repo_id,
-                            "category": p.primary_category,
-                            "tags": p.tags,
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                println!("{}", serde_json::json!({ "unheld": id }));
+            } else {
+                println!("Removed hold on '{id}'.");
+            }
+            Ok(())
+        }
+        Commands::Recover => {
+            let mut engine = EngineHandle::open(root, host_arch())?;
+            let recovered = engine.recover()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "recovered_transactions": recovered })
+                );
+            } else {
+                println!("Recovered {} interrupted transaction(s).", recovered.len());
+                for tx_id in recovered {
+                    println!("  rolled back {tx_id}");
+                }
+            }
+            Ok(())
+        }
+        Commands::List => {
+            let engine = EngineHandle::open(root, host_arch())?;
+            let packages = engine.list_installed()?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&packages)?);
             } else if packages.is_empty() {
                 println!("No packages installed.");
             } else {
                 for p in packages {
-                    println!("{} {} [{}]", p.id, p.version, p.repo_id);
+                    let hold = if p.held { " [HELD]" } else { "" };
+                    println!("{} {} [{}]{hold}", p.id, p.version, p.repo_id);
                 }
             }
             Ok(())
         }
         Commands::Verify => {
-            let mut mgr = TransactionManager::open(root)?;
-            let recovered = mgr.recover_interrupted_transactions()?;
-            let ids = mgr.db().list_package_ids()?;
+            let mut engine = EngineHandle::open(root, host_arch())?;
+            let recovered = engine.recover()?;
+            engine.integrity_check()?;
+            let summaries = engine.list_installed()?;
             let mut issues = Vec::new();
             let mut checked_files = 0usize;
 
-            for id in &ids {
-                if let Some(pkg) = mgr.db().get_package(id)? {
+            for summary in &summaries {
+                if let Some(pkg) = engine.get_installed(&summary.id)? {
                     for f in &pkg.files {
                         checked_files += 1;
                         let target = root.join(&f.path);
                         if !target.is_file() {
-                            issues.push(format!("{id}: missing file {}", f.path));
+                            issues.push(format!("{}: missing file {}", summary.id, f.path));
                             continue;
                         }
                         let data = fs::read(&target)
@@ -738,32 +842,30 @@ fn run(cli: Cli) -> Result<()> {
                         let actual = compute_sha256(&data);
                         if actual != f.sha256 && !f.is_config {
                             issues.push(format!(
-                                "{id}: digest mismatch for {} (expected {}, got {actual})",
-                                f.path, f.sha256
+                                "{}: digest mismatch for {} (expected {}, got {actual})",
+                                summary.id, f.path, f.sha256
                             ));
                         }
                     }
                 }
             }
 
-            // Sanity-check file digest helper usage is exercised cleanly.
-            let _ = sha256_file;
-
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "ok": issues.is_empty(),
+                        "integrity_check": "ok",
                         "recovered_transactions": recovered,
-                        "packages_checked": ids.len(),
+                        "packages_checked": summaries.len(),
                         "files_checked": checked_files,
                         "issues": issues,
                     })
                 );
             } else {
                 println!(
-                    "Verified {} packages ({} files); recovered {} interrupted transactions.",
-                    ids.len(),
+                    "Verified {} packages ({} files); SQLite integrity ok; recovered {} interrupted transactions.",
+                    summaries.len(),
                     checked_files,
                     recovered.len()
                 );
