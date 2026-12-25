@@ -444,3 +444,264 @@ fn negative_corrupt_dpk_and_ownership_conflict_rejected() {
     );
     assert!(res.is_err());
 }
+
+#[test]
+fn phase6_root_key_rotation_e2e() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_dir = tmp.path().join("repo");
+    let key1 = SigningKeyFile::generate();
+    let key2 = SigningKeyFile::generate();
+
+    // Publish v1 signed with key1 and sync using 1.root.json
+    build_signed_repo(&repo_dir, "1.0.0", b"v1", b"cfg=1\n", &key1, 1, 30);
+    let repo_url = Url::from_directory_path(&repo_dir).unwrap();
+    let trusted_root = repo_dir.join("metadata/1.root.json");
+    let out = depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "rot",
+            repo_url.as_str(),
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = depot_cmd(&root, &["update"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Rotate to key2: 2.root.json signed by BOTH key1 (previous) and key2 (new)
+    fs::remove_file(repo_dir.join("org.example.app-1.0.0.dpk")).unwrap();
+    let build_tmp = tempdir().unwrap();
+    let pkg_dir = build_tmp.path().join("app");
+    init_package(
+        &pkg_dir,
+        &InitOptions {
+            id: "org.example.app".to_string(),
+            name: "Example App".to_string(),
+            version: "1.1.0".to_string(),
+            description: "Rotated root test".to_string(),
+            license: Some("Apache-2.0".to_string()),
+            category: Some("utilities".to_string()),
+            tags: vec!["rotation".to_string()],
+            architectures: vec![Architecture::Arm64, Architecture::X86_64],
+            android_min: Some(34),
+            abi: None,
+            optional_deps: Vec::new(),
+            config_files: Vec::new(),
+        },
+    )
+    .unwrap();
+    let dpk_v2 = repo_dir.join("org.example.app-1.1.0.dpk");
+    pack_package_default(&pkg_dir, &dpk_v2).unwrap();
+    let index = generate_repo_index(&repo_dir, &IndexOptions::default()).unwrap();
+    fs::write(repo_dir.join("index.json"), index.to_json_pretty().unwrap()).unwrap();
+
+    let mut opts = SignRepoOptions::with_expiry_days(repo_dir.join("metadata"), 2, 30);
+    opts.previous_root_keys = vec![key1];
+    sign_repository(&index, &key2, &opts).unwrap();
+
+    // Client still pinned to 1.root.json must verify rotation chain to 2.root.json and update!
+    let out = depot_cmd(&root, &["update"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = depot_cmd(&root, &["--json", "info", "org.example.app"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1.1.0"));
+}
+
+#[test]
+fn phase6_multi_repo_priority_override() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_low = tmp.path().join("repo-low");
+    let repo_high = tmp.path().join("repo-high");
+    let key_low = SigningKeyFile::generate();
+    let key_high = SigningKeyFile::generate();
+
+    // Lower priority repo offers HIGHER version 2.0.0; higher priority repo offers 1.0.0.
+    build_signed_repo(&repo_low, "2.0.0", b"from-low", b"c\n", &key_low, 1, 30);
+    build_signed_repo(&repo_high, "1.0.0", b"from-high", b"c\n", &key_high, 1, 30);
+
+    let out = depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "low",
+            Url::from_directory_path(&repo_low).unwrap().as_str(),
+            "--priority",
+            "10",
+            "--trusted-root",
+            repo_low.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let out = depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "high",
+            Url::from_directory_path(&repo_high).unwrap().as_str(),
+            "--priority",
+            "50",
+            "--trusted-root",
+            repo_high.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+
+    let out = depot_cmd(&root, &["update"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Higher explicit repository priority MUST win (1.0.0 from 'high' over 2.0.0 from 'low').
+    let out = depot_cmd(&root, &["--json", "info", "org.example.app"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"repo_id\": \"high\""), "got: {stdout}");
+    assert!(stdout.contains("\"version\": \"1.0.0\""), "got: {stdout}");
+}
+
+#[test]
+fn phase6_virtual_provider_resolution_and_conflict() {
+    use depot_engine::resolver::ConflictSpec;
+
+    let candidates = vec![
+        PackageCandidate {
+            id: "org.example.app".to_string(),
+            version: Version::parse("1.0.0").unwrap(),
+            repo_id: "official".to_string(),
+            repo_priority: 10,
+            provides: Vec::new(),
+            replaces: Vec::new(),
+            conflicts: Vec::new(),
+            dependencies: vec![DependencySpec {
+                package_id: "org.example.http-client".to_string(),
+                version_req: VersionReq::STAR,
+                optional: false,
+            }],
+            architectures: Vec::new(),
+            abi_requires: Vec::new(),
+        },
+        PackageCandidate {
+            id: "org.example.curl".to_string(),
+            version: Version::parse("1.0.0").unwrap(),
+            repo_id: "official".to_string(),
+            repo_priority: 10,
+            provides: vec!["org.example.http-client".to_string()],
+            replaces: Vec::new(),
+            conflicts: vec![ConflictSpec {
+                package_id: "org.example.wget".to_string(),
+                version_req: VersionReq::STAR,
+            }],
+            dependencies: Vec::new(),
+            architectures: Vec::new(),
+            abi_requires: Vec::new(),
+        },
+        PackageCandidate {
+            id: "org.example.wget".to_string(),
+            version: Version::parse("1.0.0").unwrap(),
+            repo_id: "official".to_string(),
+            repo_priority: 10,
+            provides: vec!["org.example.http-client".to_string()],
+            replaces: Vec::new(),
+            conflicts: Vec::new(),
+            dependencies: Vec::new(),
+            architectures: Vec::new(),
+            abi_requires: Vec::new(),
+        },
+    ];
+
+    let curl_only = vec![
+        candidates[0].clone(),
+        PackageCandidate {
+            conflicts: Vec::new(),
+            ..candidates[1].clone()
+        },
+    ];
+    // Virtual provider satisfies dependency
+    let resolved = resolve(
+        &curl_only,
+        &[(
+            "org.example.app".to_string(),
+            VersionReq::parse("^1.0").unwrap(),
+        )],
+        &ResolveOptions::default(),
+    )
+    .unwrap();
+    assert!(resolved.iter().any(|p| p.id == "org.example.app"));
+    assert!(resolved.iter().any(|p| p.id == "org.example.curl"));
+
+    // Explicit conflict between curl and wget must fail
+    let conflict = resolve(
+        &candidates,
+        &[
+            ("org.example.curl".to_string(), VersionReq::STAR),
+            ("org.example.wget".to_string(), VersionReq::STAR),
+        ],
+        &ResolveOptions::default(),
+    );
+    assert!(conflict.is_err());
+}
+
+#[test]
+fn phase6_repeated_verify_and_recover_idempotency() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_dir = tmp.path().join("repo");
+    let key = SigningKeyFile::generate();
+
+    build_signed_repo(&repo_dir, "1.0.0", b"stable", b"k=v\n", &key, 1, 30);
+    let out = depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "r",
+            Url::from_directory_path(&repo_dir).unwrap().as_str(),
+            "--trusted-root",
+            repo_dir.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    assert!(depot_cmd(&root, &["update"]).status.success());
+    assert!(depot_cmd(&root, &["install", "org.example.app"])
+        .status
+        .success());
+
+    for _ in 0..3 {
+        let rec = depot_cmd(&root, &["--json", "recover"]);
+        assert!(
+            rec.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rec.stderr)
+        );
+        assert!(String::from_utf8_lossy(&rec.stdout).contains("[]"));
+
+        let ver = depot_cmd(&root, &["--json", "verify"]);
+        assert!(
+            ver.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ver.stderr)
+        );
+        assert!(String::from_utf8_lossy(&ver.stdout).contains("\"ok\":true"));
+    }
+}
