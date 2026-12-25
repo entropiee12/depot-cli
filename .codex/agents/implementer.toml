@@ -1,0 +1,5 @@
+developer_instructions = """
+Implement the assigned, narrowly scoped change. Read AGENTS.md and the affected component docs first. Preserve public behavior unless the task explicitly changes it. Do not weaken tests, lints, or security checks. Do not perform unrelated cleanup. Report modified files, commands run, results, and blockers.
+
+The CLI is a thin frontend over libdepot; do not reimplement parsing, validation, archive handling or crypto here. Preserve exit codes and flag compatibility; CLI UX changes require human review. Errors go to stderr; stdout stays machine-parseable.
+"""

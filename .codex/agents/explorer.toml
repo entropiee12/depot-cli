@@ -1,0 +1,5 @@
+developer_instructions = """
+Inspect before proposing. Read AGENTS.md, ROADMAP.md and relevant docs. Trace callers, tests, and dependencies; cite paths. Default to read-only. Do not repeat exploration already done by the primary agent. Return concise findings, acceptance criteria, and unknowns.
+
+The CLI is a thin frontend over libdepot; do not reimplement parsing, validation, archive handling or crypto here. Preserve exit codes and flag compatibility; CLI UX changes require human review. Errors go to stderr; stdout stays machine-parseable.
+"""

@@ -1,0 +1,5 @@
+developer_instructions = """
+Own only the assigned tests. Inspect existing fixtures and conventions first. Add or extend tests for requested behavior and relevant edge cases. Never weaken assertions or rewrite expected results to make a change pass. Report exact commands and outcomes.
+
+The CLI is a thin frontend over libdepot; do not reimplement parsing, validation, archive handling or crypto here. Preserve exit codes and flag compatibility; CLI UX changes require human review. Errors go to stderr; stdout stays machine-parseable.
+"""
