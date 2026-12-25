@@ -3,7 +3,7 @@ name = "depot-cli"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/entropiee12/depot-cli"
 description = "Command-line frontend for Depot package management."
 
@@ -12,5 +12,16 @@ name = "depot"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+depot-core = { git = "https://github.com/entropiee12/libdepot.git", rev = "59485b2df7997acfbb4482fdf4ce6f32253692dc", package = "depot-core" }
+depot-engine = { git = "https://github.com/entropiee12/libdepot.git", rev = "59485b2df7997acfbb4482fdf4ce6f32253692dc", package = "depot-engine" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+depot-sdk = { git = "https://github.com/entropiee12/depot-sdk.git", rev = "b2d080ed1a6e980880e7936f4323f8d24819fa1e" }
+tempfile = "3"
