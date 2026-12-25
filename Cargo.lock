@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "depot-core"
 version = "0.1.0"
-source = "git+https://github.com/entropiee12/libdepot.git?rev=32bcf343cc80d44a333a72c01f553a5af423806a#32bcf343cc80d44a333a72c01f553a5af423806a"
+source = "git+https://github.com/entropiee12/libdepot.git?rev=59485b2df7997acfbb4482fdf4ce6f32253692dc#59485b2df7997acfbb4482fdf4ce6f32253692dc"
 dependencies = [
  "depot-format",
 ]
@@ -371,7 +371,7 @@ dependencies = [
 [[package]]
 name = "depot-engine"
 version = "0.1.0"
-source = "git+https://github.com/entropiee12/libdepot.git?rev=32bcf343cc80d44a333a72c01f553a5af423806a#32bcf343cc80d44a333a72c01f553a5af423806a"
+source = "git+https://github.com/entropiee12/libdepot.git?rev=59485b2df7997acfbb4482fdf4ce6f32253692dc#59485b2df7997acfbb4482fdf4ce6f32253692dc"
 dependencies = [
  "chrono",
  "depot-core",
@@ -392,7 +392,7 @@ dependencies = [
 [[package]]
 name = "depot-format"
 version = "0.1.0"
-source = "git+https://github.com/entropiee12/depot-format.git?rev=8af153d14bb580f3fe7959a23eded9732023a4c4#8af153d14bb580f3fe7959a23eded9732023a4c4"
+source = "git+https://github.com/entropiee12/depot-format.git?rev=30d2e7877da8c58facd84e616457aa547ff582d3#30d2e7877da8c58facd84e616457aa547ff582d3"
 dependencies = [
  "semver",
  "serde",
@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "depot-sdk"
 version = "0.1.0"
-source = "git+https://github.com/entropiee12/depot-sdk.git?rev=bc2bc74173e52f6f5c49f34033d9e83d9450d4df#bc2bc74173e52f6f5c49f34033d9e83d9450d4df"
+source = "git+https://github.com/entropiee12/depot-sdk.git?rev=b2d080ed1a6e980880e7936f4323f8d24819fa1e#b2d080ed1a6e980880e7936f4323f8d24819fa1e"
 dependencies = [
  "anyhow",
  "chrono",
