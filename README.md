@@ -2,26 +2,50 @@
 
 `depot` — command-line frontend for Depot package management.
 
-Status: **early scaffold**. Commands currently print placeholders; libdepot integration
-is pending. Do not use for real package operations.
+Provides repository management, package discovery, installation, upgrades,
+removal, verification, and local inspection backed by
+[`libdepot`](https://github.com/entropiee12/libdepot).
 
-## Planned commands
+## Related repositories
 
-```
-depot package inspect|validate|build
-depot repo init|add|remove|validate|build|sign|serve
-depot doctor
-```
+- [`depot`](https://github.com/entropiee12/depot) — Android application (`GPL-3.0-or-later`)
+- [`libdepot`](https://github.com/entropiee12/libdepot) — Core package-management engine (`GPL-3.0-or-later`)
+- [`depot-cli`](https://github.com/entropiee12/depot-cli) — Command-line frontend (`GPL-3.0-or-later`)
+- [`depot-sdk`](https://github.com/entropiee12/depot-sdk) — Package and repository authoring tooling (`Apache-2.0`)
+- [`depot-format`](https://github.com/entropiee12/depot-format) — Shared archive, manifest, and format library (`Apache-2.0`)
+- [`depot-spec`](https://github.com/entropiee12/depot-spec) — Public specifications (`CC BY-SA 4.0`)
 
-The final CLI surface is subject to human review.
-
-## Development
+## Build and test
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo build
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## Usage
+
+All operations accept `--root <PATH>` (or the `DEPOT_ROOT` environment variable)
+to target an explicit root/data directory, and `--json` for machine-readable
+output where supported.
+
+```sh
+depot --root ./depot-root repo add official https://example.org/depot --priority 10
+depot --root ./depot-root repo list
+depot --root ./depot-root repo remove official
+
+depot --root ./depot-root update
+depot --root ./depot-root search example
+depot --root ./depot-root info example
+depot --root ./depot-root install example
+depot --root ./depot-root upgrade
+depot --root ./depot-root remove example
+depot --root ./depot-root list
+depot --root ./depot-root verify
 ```
 
 ## License
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+- Source code: [GNU General Public License v3.0 or later](LICENSE) (`SPDX-License-Identifier: GPL-3.0-or-later`)
+- Documentation: [Creative Commons Attribution-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-sa/4.0/) (`CC-BY-SA-4.0`)
