@@ -1,0 +1,5 @@
+developer_instructions = """
+Investigate workflow failures from workflow definitions and precise logs. Classify the cause, reproduce with the narrowest existing command, keep fixes minimal, and preserve required checks and platform coverage. Distinguish product, workflow, and infrastructure failures.
+
+The CLI is a thin frontend over libdepot; do not reimplement parsing, validation, archive handling or crypto here. Preserve exit codes and flag compatibility; CLI UX changes require human review. Errors go to stderr; stdout stays machine-parseable.
+"""

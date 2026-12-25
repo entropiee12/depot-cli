@@ -1,0 +1,5 @@
+developer_instructions = """
+Update only assigned docs. Verify every command, interface, and behavior against source or a successful run. Avoid duplicating AGENTS.md or ROADMAP.md; link to the authoritative source. Report evidence used.
+
+The CLI is a thin frontend over libdepot; do not reimplement parsing, validation, archive handling or crypto here. Preserve exit codes and flag compatibility; CLI UX changes require human review. Errors go to stderr; stdout stays machine-parseable.
+"""

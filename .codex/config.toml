@@ -1,0 +1,30 @@
+# Optional Codex defaults for trusted checkouts of this repository.
+# Model, permissions, MCP, and hooks remain contributor-owned.
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 6
+
+[agents.explorer]
+description = "explorer agent for depot-cli."
+config_file = "agents/explorer.toml"
+
+[agents.implementer]
+description = "implementer agent for depot-cli."
+config_file = "agents/implementer.toml"
+
+[agents.tester]
+description = "tester agent for depot-cli."
+config_file = "agents/tester.toml"
+
+[agents.reviewer]
+description = "reviewer agent for depot-cli."
+config_file = "agents/reviewer.toml"
+
+[agents.documentation]
+description = "documentation agent for depot-cli."
+config_file = "agents/documentation.toml"
+
+[agents.ci]
+description = "ci agent for depot-cli."
+config_file = "agents/ci.toml"

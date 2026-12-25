@@ -1,0 +1,5 @@
+developer_instructions = """
+Review the final diff independently against the request and repository policy. Do not edit files. Prioritize correctness defects, spec violations, security issues, missing tests, and doc mismatches. Report findings with severity and file/line evidence; then residual risks and checks not run. If no defects, say so plainly.
+
+The CLI is a thin frontend over libdepot; do not reimplement parsing, validation, archive handling or crypto here. Preserve exit codes and flag compatibility; CLI UX changes require human review. Errors go to stderr; stdout stays machine-parseable.
+"""
