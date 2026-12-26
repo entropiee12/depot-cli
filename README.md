@@ -3,8 +3,8 @@
 `depot` — command-line frontend for Depot package management.
 
 Provides repository management, package discovery, installation, upgrades,
-removal, verification, and local inspection backed by
-[`libdepot`](https://github.com/entropiee12/libdepot).
+removal, holds, recovery, cache cleanup, shell completions, and verification
+backed by [`libdepot`](https://github.com/entropiee12/libdepot).
 
 ## Related repositories
 
@@ -21,28 +21,34 @@ removal, verification, and local inspection backed by
 cargo build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
 ## Usage
 
-All operations accept `--root <PATH>` (or the `DEPOT_ROOT` environment variable)
-to target an explicit root/data directory, and `--json` for machine-readable
-output where supported.
+All operations accept `--root <PATH>` (or `DEPOT_ROOT`) to target an explicit
+isolated root/data directory, and `--json` for machine-readable output where
+supported.
 
 ```sh
-depot --root ./depot-root repo add official https://example.org/depot --priority 10
+depot --root ./depot-root repo add official https://example.org/depot --priority 10 --trusted-root 1.root.json
 depot --root ./depot-root repo list
-depot --root ./depot-root repo remove official
-
 depot --root ./depot-root update
 depot --root ./depot-root search example
 depot --root ./depot-root info example
+depot --root ./depot-root install example --dry-run
 depot --root ./depot-root install example
+depot --root ./depot-root hold example --reason "pinned"
+depot --root ./depot-root unhold example
+depot --root ./depot-root upgrade --dry-run
 depot --root ./depot-root upgrade
+depot --root ./depot-root remove example --dry-run
 depot --root ./depot-root remove example
+depot --root ./depot-root clean
+depot --root ./depot-root recover
 depot --root ./depot-root list
 depot --root ./depot-root verify
+depot completions bash
 ```
 
 ## License

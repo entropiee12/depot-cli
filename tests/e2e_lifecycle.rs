@@ -868,3 +868,132 @@ fn integration_plan_upgrade_all_skips_incompatible_arch_and_abi() {
     assert_eq!(String::from_utf8_lossy(&up.stdout).trim(), "[]");
     assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"v1");
 }
+
+#[test]
+fn wave1_dry_run_clean_completions_and_malformed_abi_rejection() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_dir = tmp.path().join("repo");
+    let key = SigningKeyFile::generate();
+
+    build_signed_repo(&repo_dir, "1.0.0", b"v1", b"c\n", &key, 1, 30);
+    assert!(depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "r",
+            Url::from_directory_path(&repo_dir).unwrap().as_str(),
+            "--trusted-root",
+            repo_dir.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    )
+    .status
+    .success());
+    assert!(depot_cmd(&root, &["update"]).status.success());
+
+    // 1. install --dry-run does not mutate files or SQLite state.
+    let dry_install = depot_cmd(
+        &root,
+        &["--json", "install", "org.example.app", "--dry-run"],
+    );
+    assert!(
+        dry_install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_install.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_install.stdout).contains("\"dry_run\":true"));
+    assert!(!root.join("bin/app").exists());
+
+    // Real install, then publish v2.0.0 and test upgrade --dry-run.
+    assert!(depot_cmd(&root, &["install", "org.example.app"])
+        .status
+        .success());
+    fs::remove_file(repo_dir.join("org.example.app-1.0.0.dpk")).unwrap();
+    build_signed_repo(&repo_dir, "2.0.0", b"v2", b"c\n", &key, 2, 30);
+    assert!(depot_cmd(&root, &["update"]).status.success());
+
+    let dry_upgrade = depot_cmd(&root, &["--json", "upgrade", "--dry-run"]);
+    assert!(
+        dry_upgrade.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_upgrade.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_upgrade.stdout).contains("\"to\": \"2.0.0\""));
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"v1");
+
+    // 2. remove --dry-run does not remove installed files.
+    let dry_remove = depot_cmd(&root, &["--json", "remove", "org.example.app", "--dry-run"]);
+    assert!(
+        dry_remove.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_remove.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_remove.stdout).contains("\"action\":\"remove\""));
+    assert!(root.join("bin/app").exists());
+
+    // 3. clean removes <root>/.depot/cache and reports bytes reclaimed.
+    let cache_dir = root.join(".depot/cache");
+    assert!(cache_dir.exists());
+    let clean_out = depot_cmd(&root, &["--json", "clean"]);
+    assert!(
+        clean_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&clean_out.stdout).contains("\"cleaned\":true"));
+    assert!(!cache_dir.exists());
+
+    // 4. completions generates non-empty bash/zsh/fish output.
+    for shell in ["bash", "zsh", "fish"] {
+        let comp = depot_cmd(&root, &["completions", shell]);
+        assert!(
+            comp.status.success(),
+            "completions {shell} failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        assert!(!comp.stdout.is_empty(), "empty completions for {shell}");
+    }
+
+    // 5. malformed abi_version fails explicitly instead of falling back to VersionReq::STAR.
+    let bad_repo = tmp.path().join("bad-repo");
+    fs::create_dir_all(&bad_repo).unwrap();
+    let bad_idx = serde_json::json!({
+        "schema": 1,
+        "packages": [{
+            "id": "org.example.badabi",
+            "name": "Bad ABI",
+            "version": "1.0.0",
+            "description": "Invalid abi_version requirement",
+            "filename": "org.example.badabi-1.0.0.dpk",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "size_bytes": 1,
+            "abi": "org.depot.libdepot",
+            "abi_version": "not-a-valid-semver-req"
+        }]
+    });
+    fs::write(
+        bad_repo.join("index.json"),
+        serde_json::to_string_pretty(&bad_idx).unwrap(),
+    )
+    .unwrap();
+    let bad_root = tmp.path().join("bad-root");
+    assert!(depot_cmd(
+        &bad_root,
+        &[
+            "repo",
+            "add",
+            "bad",
+            Url::from_directory_path(&bad_repo).unwrap().as_str(),
+        ],
+    )
+    .status
+    .success());
+    let bad_update = depot_cmd(&bad_root, &["update"]);
+    assert!(!bad_update.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_update.stderr).contains("invalid abi_version"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_update.stderr)
+    );
+}

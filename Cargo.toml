@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 depot-core = { git = "https://github.com/entropiee12/libdepot.git", rev = "f7fdde58932c3cfd8718cd2125f15148313dd5d0", package = "depot-core" }
 depot-engine = { git = "https://github.com/entropiee12/libdepot.git", rev = "f7fdde58932c3cfd8718cd2125f15148313dd5d0", package = "depot-engine" }
 semver = "1"
