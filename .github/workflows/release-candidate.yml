@@ -1,0 +1,65 @@
+name: release-candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-rc-artifact:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      BIN_NAME: depot
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Build release binary
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}" --bin "${BIN_NAME}"
+
+      - name: Stage binary and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          OUT_BIN="${BIN_NAME}-${TARGET}"
+          cp "target/${TARGET}/release/${BIN_NAME}" "dist/${OUT_BIN}"
+          cd dist
+          sha256sum "${OUT_BIN}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign SHA256SUMS with Sigstore cosign (keyless OIDC)
+        run: |
+          set -euo pipefail
+          cd dist
+          cosign sign-blob --yes \
+            --output-signature SHA256SUMS.sig \
+            --output-certificate SHA256SUMS.pem \
+            SHA256SUMS
+          test -s SHA256SUMS.sig || { echo "::error::SHA256SUMS.sig is missing or empty"; exit 1; }
+          test -s SHA256SUMS.pem || { echo "::error::SHA256SUMS.pem is missing or empty"; exit 1; }
+
+      - name: Upload release-candidate artifact (non-publishing)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: depot-cli-rc-linux-x86_64
+          path: |
+            dist/depot-x86_64-unknown-linux-gnu
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+            dist/SHA256SUMS.pem
+          if-no-files-found: error
