@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{generate, Shell};
 use depot_core::archive::{extract_to_dir, Limits, MANIFEST_FILE_NAME};
 use depot_core::digest::verify_sha256_reader;
 use depot_core::manifest::Manifest;
@@ -87,6 +88,9 @@ enum Commands {
     Install {
         /// Package ID or path to a .dpk file.
         target: String,
+        /// Show the planned installation without modifying state or files.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Upgrade one installed package, or all packages with newer versions available.
     Upgrade {
@@ -95,6 +99,9 @@ enum Commands {
         /// Optional override for configuration file handling.
         #[arg(long, value_enum)]
         config_policy: Option<PolicyArg>,
+        /// Show planned upgrades without modifying state or files.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Remove an installed package.
     Remove {
@@ -103,6 +110,17 @@ enum Commands {
         /// Optional override for configuration file handling.
         #[arg(long, value_enum)]
         config_policy: Option<PolicyArg>,
+        /// Show the planned removal without modifying state or files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Clear cached repository metadata and temporary files inside --root.
+    Clean,
+    /// Generate shell completion scripts for bash, zsh, or fish.
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: Shell,
     },
     /// Pin an installed package at its current version to prevent upgrades.
     Hold {
@@ -207,6 +225,22 @@ fn host_arch() -> Arch {
     } else {
         Arch::X86_64
     }
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            total += dir_size_bytes(&path);
+        } else if let Ok(meta) = path.metadata() {
+            total += meta.len();
+        }
+    }
+    total
 }
 
 fn state_dir(root: &Path) -> PathBuf {
@@ -576,18 +610,22 @@ fn run(cli: Cli) -> Result<()> {
                         .iter()
                         .filter_map(|s| Arch::parse(s).ok())
                         .collect();
-                    let abi_requires = entry
-                        .abi_version
-                        .as_deref()
-                        .map(|ver| {
+                    let abi_requires = match entry.abi_version.as_deref() {
+                        Some(ver) => {
+                            let req = semver::VersionReq::parse(ver).with_context(|| {
+                                format!(
+                                    "invalid abi_version requirement '{}' for package '{}' in repo '{}'",
+                                    ver, entry.id, repo.id
+                                )
+                            })?;
                             vec![AbiRequirement {
                                 name: entry.abi.clone().unwrap_or_else(|| "libdepot".to_string()),
-                                version_req: semver::VersionReq::parse(ver)
-                                    .unwrap_or(semver::VersionReq::STAR),
+                                version_req: req,
                                 arch: Some(host_arch()),
                             }]
-                        })
-                        .unwrap_or_default();
+                        }
+                        None => Vec::new(),
+                    };
                     eng_entries.push(EngineRepoIndexEntry {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
@@ -729,7 +767,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Install { target } => {
+        Commands::Install { target, dry_run } => {
             let mut engine = EngineHandle::open(root, host_arch())?;
             let target_path = PathBuf::from(&target);
             let payload = if target_path.is_file() {
@@ -742,6 +780,30 @@ fn run(cli: Cli) -> Result<()> {
                 let dpk_path = resolve_cached_dpk_path(pkg)?;
                 load_dpk_payload(&dpk_path, &pkg.repo_id)?
             };
+            if dry_run {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dry_run": true,
+                            "action": "install",
+                            "package_id": payload.id,
+                            "version": payload.version,
+                            "repo_id": payload.repo_id,
+                            "files": payload.files.len(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "Would install {} {} from {} ({} files)",
+                        payload.id,
+                        payload.version,
+                        payload.repo_id,
+                        payload.files.len()
+                    );
+                }
+                return Ok(());
+            }
             let summary = engine.install(&payload)?;
             if cli.json {
                 println!(
@@ -761,7 +823,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Upgrade { id, config_policy } => {
+        Commands::Upgrade {
+            id,
+            config_policy,
+            dry_run,
+        } => {
             let mut engine = EngineHandle::open(root, host_arch())?;
             let catalog = load_catalog(root)?;
             let override_policy = config_policy.map(Into::into);
@@ -786,48 +852,53 @@ fn run(cli: Cli) -> Result<()> {
                             installed_pkgs.push(pkg);
                         }
                     }
-                    let candidates: Vec<PackageCandidate> = catalog
-                        .packages
-                        .iter()
-                        .filter_map(|p| {
-                            let version = Version::parse(&p.entry.version).ok()?;
-                            let architectures = p
-                                .entry
-                                .architectures
-                                .iter()
-                                .filter_map(|s| Arch::parse(s).ok())
-                                .collect();
-                            let abi_requires = p
-                                .entry
-                                .abi_version
-                                .as_deref()
-                                .map(|ver| {
-                                    vec![AbiRequirement {
-                                        name: p
-                                            .entry
-                                            .abi
-                                            .clone()
-                                            .unwrap_or_else(|| "libdepot".to_string()),
-                                        version_req: semver::VersionReq::parse(ver)
-                                            .unwrap_or(semver::VersionReq::STAR),
-                                        arch: Some(host_arch()),
-                                    }]
-                                })
-                                .unwrap_or_default();
-                            Some(PackageCandidate {
-                                id: p.entry.id.clone(),
-                                version,
-                                repo_id: p.repo_id.clone(),
-                                repo_priority: p.repo_priority,
-                                architectures,
-                                abi_requires,
-                                provides: Vec::new(),
-                                replaces: Vec::new(),
-                                dependencies: Vec::new(),
-                                conflicts: Vec::new(),
-                            })
-                        })
-                        .collect();
+                    let mut candidates = Vec::with_capacity(catalog.packages.len());
+                    for p in &catalog.packages {
+                        let version = Version::parse(&p.entry.version).with_context(|| {
+                            format!(
+                                "invalid SemVer '{}' for package '{}'",
+                                p.entry.version, p.entry.id
+                            )
+                        })?;
+                        let architectures = p
+                            .entry
+                            .architectures
+                            .iter()
+                            .filter_map(|s| Arch::parse(s).ok())
+                            .collect();
+                        let abi_requires = match p.entry.abi_version.as_deref() {
+                            Some(ver) => {
+                                let req = semver::VersionReq::parse(ver).with_context(|| {
+                                    format!(
+                                        "invalid abi_version requirement '{}' for package '{}'",
+                                        ver, p.entry.id
+                                    )
+                                })?;
+                                vec![AbiRequirement {
+                                    name: p
+                                        .entry
+                                        .abi
+                                        .clone()
+                                        .unwrap_or_else(|| "libdepot".to_string()),
+                                    version_req: req,
+                                    arch: Some(host_arch()),
+                                }]
+                            }
+                            None => Vec::new(),
+                        };
+                        candidates.push(PackageCandidate {
+                            id: p.entry.id.clone(),
+                            version,
+                            repo_id: p.repo_id.clone(),
+                            repo_priority: p.repo_priority,
+                            architectures,
+                            abi_requires,
+                            provides: Vec::new(),
+                            replaces: Vec::new(),
+                            dependencies: Vec::new(),
+                            conflicts: Vec::new(),
+                        });
+                    }
                     engine
                         .plan_upgrade_all(&installed_pkgs, &candidates, &available_abis)?
                         .into_iter()
@@ -847,6 +918,16 @@ fn run(cli: Cli) -> Result<()> {
                 if new_ver <= cur_ver {
                     continue;
                 }
+                if dry_run {
+                    upgraded.push(serde_json::json!({
+                        "dry_run": true,
+                        "package_id": pkg_id,
+                        "from": installed.version,
+                        "to": candidate.entry.version,
+                        "repo_id": candidate.repo_id,
+                    }));
+                    continue;
+                }
                 let dpk_path = resolve_cached_dpk_path(candidate)?;
                 let payload = load_dpk_payload(&dpk_path, &candidate.repo_id)?;
                 let summary = engine.upgrade(&payload, override_policy)?;
@@ -864,19 +945,58 @@ fn run(cli: Cli) -> Result<()> {
                 println!("All installed packages are up to date.");
             } else {
                 for item in upgraded {
-                    println!(
-                        "Upgraded {} {} -> {} (tx {})",
-                        item["package_id"].as_str().unwrap_or(""),
-                        item["from"].as_str().unwrap_or(""),
-                        item["to"].as_str().unwrap_or(""),
-                        item["tx_id"].as_str().unwrap_or(""),
-                    );
+                    if dry_run {
+                        println!(
+                            "Would upgrade {} {} -> {} [{}]",
+                            item["package_id"].as_str().unwrap_or(""),
+                            item["from"].as_str().unwrap_or(""),
+                            item["to"].as_str().unwrap_or(""),
+                            item["repo_id"].as_str().unwrap_or(""),
+                        );
+                    } else {
+                        println!(
+                            "Upgraded {} {} -> {} (tx {})",
+                            item["package_id"].as_str().unwrap_or(""),
+                            item["from"].as_str().unwrap_or(""),
+                            item["to"].as_str().unwrap_or(""),
+                            item["tx_id"].as_str().unwrap_or(""),
+                        );
+                    }
                 }
             }
             Ok(())
         }
-        Commands::Remove { id, config_policy } => {
+        Commands::Remove {
+            id,
+            config_policy,
+            dry_run,
+        } => {
             let mut engine = EngineHandle::open(root, host_arch())?;
+            if dry_run {
+                let Some(pkg) = engine.get_installed(&id)? else {
+                    bail!("package '{id}' is not installed");
+                };
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dry_run": true,
+                            "action": "remove",
+                            "package_id": pkg.id,
+                            "version": pkg.version,
+                            "files": pkg.files.len(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "Would remove {} {} ({} files)",
+                        pkg.id,
+                        pkg.version,
+                        pkg.files.len()
+                    );
+                }
+                return Ok(());
+            }
             let summary = engine.remove(&id, config_policy.map(Into::into))?;
             if cli.json {
                 println!(
@@ -896,6 +1016,31 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 }
             }
+            Ok(())
+        }
+        Commands::Clean => {
+            let cache_dir = state_dir(root).join("cache");
+            let bytes_reclaimed = dir_size_bytes(&cache_dir);
+            if cache_dir.exists() {
+                fs::remove_dir_all(&cache_dir)
+                    .with_context(|| format!("failed to remove {}", cache_dir.display()))?;
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "cleaned": true,
+                        "bytes_reclaimed": bytes_reclaimed,
+                    })
+                );
+            } else {
+                println!("Cleaned cache ({bytes_reclaimed} bytes reclaimed).");
+            }
+            Ok(())
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "depot", &mut std::io::stdout());
             Ok(())
         }
         Commands::Hold { id, reason } => {
