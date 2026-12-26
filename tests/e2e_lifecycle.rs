@@ -705,3 +705,166 @@ fn phase6_repeated_verify_and_recover_idempotency() {
         assert!(String::from_utf8_lossy(&ver.stdout).contains("\"ok\":true"));
     }
 }
+
+#[test]
+fn integration_multi_repo_tiebreak_and_plan_upgrade_all() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_alpha = tmp.path().join("repo-alpha");
+    let repo_beta = tmp.path().join("repo-beta");
+    let key_alpha = SigningKeyFile::generate();
+    let key_beta = SigningKeyFile::generate();
+
+    // Equal priority (20) and equal version (1.0.0): lexicographically smaller repo_id ("alpha") MUST win.
+    build_signed_repo(&repo_alpha, "1.0.0", b"alpha", b"c\n", &key_alpha, 1, 30);
+    build_signed_repo(&repo_beta, "1.0.0", b"beta", b"c\n", &key_beta, 1, 30);
+
+    assert!(depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "beta",
+            Url::from_directory_path(&repo_beta).unwrap().as_str(),
+            "--priority",
+            "20",
+            "--trusted-root",
+            repo_beta.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    )
+    .status
+    .success());
+    assert!(depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "alpha",
+            Url::from_directory_path(&repo_alpha).unwrap().as_str(),
+            "--priority",
+            "20",
+            "--trusted-root",
+            repo_alpha.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    )
+    .status
+    .success());
+
+    let out = depot_cmd(&root, &["update"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info = depot_cmd(&root, &["--json", "info", "org.example.app"]);
+    assert!(info.status.success());
+    let stdout = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        stdout.contains("\"repo_id\": \"alpha\""),
+        "expected deterministic tie-break winner 'alpha', got: {stdout}"
+    );
+
+    // Install v1.0.0, hold it, publish v2.0.0 -> `depot upgrade` (all) skips held package cleanly.
+    assert!(depot_cmd(&root, &["install", "org.example.app"])
+        .status
+        .success());
+    assert!(depot_cmd(
+        &root,
+        &["hold", "org.example.app", "--reason", "stay-on-v1"]
+    )
+    .status
+    .success());
+    fs::remove_file(repo_alpha.join("org.example.app-1.0.0.dpk")).unwrap();
+    fs::remove_file(repo_beta.join("org.example.app-1.0.0.dpk")).unwrap();
+    build_signed_repo(&repo_alpha, "2.0.0", b"alpha-v2", b"c\n", &key_alpha, 2, 30);
+    build_signed_repo(&repo_beta, "2.0.0", b"beta-v2", b"c\n", &key_beta, 2, 30);
+    assert!(depot_cmd(&root, &["update"]).status.success());
+
+    let up_held = depot_cmd(&root, &["--json", "upgrade"]);
+    assert!(
+        up_held.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_held.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&up_held.stdout).trim(), "[]");
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"alpha");
+
+    // Unhold -> `depot upgrade` (all) upgrades to 2.0.0 from 'alpha'.
+    assert!(depot_cmd(&root, &["unhold", "org.example.app"])
+        .status
+        .success());
+    let up = depot_cmd(&root, &["--json", "upgrade"]);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(String::from_utf8_lossy(&up.stdout).contains("\"to\": \"2.0.0\""));
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"alpha-v2");
+}
+
+#[test]
+fn integration_plan_upgrade_all_skips_incompatible_arch_and_abi() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_dir = tmp.path().join("repo");
+    let key = SigningKeyFile::generate();
+
+    build_signed_repo(&repo_dir, "1.0.0", b"v1", b"c\n", &key, 1, 30);
+    assert!(depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "r",
+            Url::from_directory_path(&repo_dir).unwrap().as_str(),
+            "--priority",
+            "10",
+            "--trusted-root",
+            repo_dir.join("metadata/1.root.json").to_str().unwrap(),
+        ],
+    )
+    .status
+    .success());
+    assert!(depot_cmd(&root, &["update"]).status.success());
+    assert!(depot_cmd(&root, &["install", "org.example.app"])
+        .status
+        .success());
+
+    // Publish a v2.0.0 index entry whose architecture does NOT match the host AND requires an unavailable ABI.
+    let wrong_arch = if cfg!(target_arch = "aarch64") {
+        "x86_64"
+    } else {
+        "arm64"
+    };
+    let idx = serde_json::json!({
+        "schema": 1,
+        "packages": [{
+            "id": "org.example.app",
+            "name": "Example App",
+            "version": "2.0.0",
+            "description": "Incompatible arch + ABI",
+            "filename": "org.example.app-2.0.0.dpk",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "size_bytes": 1,
+            "architectures": [wrong_arch],
+            "abi": "org.depot.missing",
+            "abi_version": "^9.0.0"
+        }]
+    });
+    fs::write(
+        repo_dir.join("index.json"),
+        serde_json::to_string_pretty(&idx).unwrap(),
+    )
+    .unwrap();
+    assert!(depot_cmd(&root, &["update"]).status.success());
+
+    let up = depot_cmd(&root, &["--json", "upgrade"]);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&up.stdout).trim(), "[]");
+    assert_eq!(fs::read(root.join("bin/app")).unwrap(), b"v1");
+}

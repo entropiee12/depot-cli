@@ -12,10 +12,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use depot_core::archive::{extract_to_dir, Limits, MANIFEST_FILE_NAME};
 use depot_core::digest::verify_sha256_reader;
 use depot_core::manifest::Manifest;
-use depot_engine::abi::Arch;
+use depot_engine::abi::{AbiProvider, AbiRequirement, Arch};
 use depot_engine::db::{ConfigPolicy, InstalledPackage};
 use depot_engine::ffi::EngineHandle;
-use depot_engine::repo::{select_preferred_index, RepoCandidate, RepoConfig, RepoSet};
+use depot_engine::repo::{
+    merge_indexes_by_priority, select_preferred_index, RepoCandidate, RepoConfig,
+    RepoIndex as EngineRepoIndex, RepoIndexEntry as EngineRepoIndexEntry, RepoSet,
+};
+use depot_engine::resolver::PackageCandidate;
 use depot_engine::trust::{compute_sha256, validate_repo_url, VerifiedRepository};
 use depot_engine::tx::{PackageFileEntry, PackagePayload};
 use semver::Version;
@@ -180,6 +184,8 @@ struct RepoIndexEntry {
     abi: Option<String>,
     #[serde(default)]
     abi_version: Option<String>,
+    #[serde(default)]
+    architectures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,7 +528,8 @@ fn run(cli: Cli) -> Result<()> {
             let engine = EngineHandle::open(root, host_arch())?;
             let repos = load_repos(root)?;
             let set = RepoSet::new(repos)?;
-            let mut catalog = CachedCatalog::default();
+            let mut repo_indexes: Vec<(i32, EngineRepoIndex)> = Vec::new();
+            let mut raw_entries: HashMap<(String, String, String), CachedPackage> = HashMap::new();
             for repo in set.enabled_by_priority() {
                 validate_repo_url(&repo.id, &repo.url)?;
                 let root_file = trusted_root_path(root, &repo.id);
@@ -556,13 +563,74 @@ fn run(cli: Cli) -> Result<()> {
                     .with_context(|| format!("failed to read {}", index_path.display()))?;
                 let index: RepoIndexFile = serde_json::from_str(&text)
                     .with_context(|| format!("failed to parse {}", index_path.display()))?;
+                let mut eng_entries = Vec::with_capacity(index.packages.len());
                 for entry in index.packages {
-                    catalog.packages.push(CachedPackage {
-                        repo_id: repo.id.clone(),
-                        repo_priority: repo.priority,
-                        repo_url: repo.url.to_string(),
-                        entry,
+                    let parsed_ver = Version::parse(&entry.version).with_context(|| {
+                        format!(
+                            "invalid SemVer '{}' for package '{}' in repo '{}'",
+                            entry.version, entry.id, repo.id
+                        )
+                    })?;
+                    let arches: Vec<Arch> = entry
+                        .architectures
+                        .iter()
+                        .filter_map(|s| Arch::parse(s).ok())
+                        .collect();
+                    let abi_requires = entry
+                        .abi_version
+                        .as_deref()
+                        .map(|ver| {
+                            vec![AbiRequirement {
+                                name: entry.abi.clone().unwrap_or_else(|| "libdepot".to_string()),
+                                version_req: semver::VersionReq::parse(ver)
+                                    .unwrap_or(semver::VersionReq::STAR),
+                                arch: Some(host_arch()),
+                            }]
+                        })
+                        .unwrap_or_default();
+                    eng_entries.push(EngineRepoIndexEntry {
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                        version: parsed_ver,
+                        primary_category: entry
+                            .category
+                            .clone()
+                            .unwrap_or_else(|| "uncategorized".to_string()),
+                        tags: entry.tags.clone(),
+                        target_path: entry.filename.clone(),
+                        sha256: Some(entry.sha256.clone()),
+                        architectures: arches,
+                        abi_requires,
                     });
+                    raw_entries.insert(
+                        (repo.id.clone(), entry.id.clone(), entry.version.clone()),
+                        CachedPackage {
+                            repo_id: repo.id.clone(),
+                            repo_priority: repo.priority,
+                            repo_url: repo.url.to_string(),
+                            entry,
+                        },
+                    );
+                }
+                repo_indexes.push((
+                    repo.priority,
+                    EngineRepoIndex {
+                        schema: if index.schema == 0 { 1 } else { index.schema },
+                        repo_id: repo.id.clone(),
+                        packages: eng_entries,
+                    },
+                ));
+            }
+            let merged = merge_indexes_by_priority(&repo_indexes);
+            let mut catalog = CachedCatalog::default();
+            for winner in merged {
+                let key = (
+                    winner.repo_id,
+                    winner.entry.id,
+                    winner.entry.version.to_string(),
+                );
+                if let Some(pkg) = raw_entries.remove(&key) {
+                    catalog.packages.push(pkg);
                 }
             }
             save_catalog(root, &catalog)?;
@@ -697,13 +765,77 @@ fn run(cli: Cli) -> Result<()> {
             let mut engine = EngineHandle::open(root, host_arch())?;
             let catalog = load_catalog(root)?;
             let override_policy = config_policy.map(Into::into);
-            let installed_list = engine.list_installed()?;
-            let targets: Vec<String> = match id {
-                Some(pkg_id) => vec![pkg_id],
-                None => installed_list.into_iter().map(|p| p.id).collect(),
-            };
             let mut upgraded = Vec::new();
-            for pkg_id in targets {
+            let planned_targets: Vec<String> = match id {
+                Some(pkg_id) => vec![pkg_id],
+                None => {
+                    let summaries = engine.list_installed()?;
+                    let mut installed_pkgs = Vec::with_capacity(summaries.len());
+                    let mut available_abis = Vec::new();
+                    for s in &summaries {
+                        if let Some(pkg) = engine.get_installed(&s.id)? {
+                            if let (Some(name), Some(ver_str)) = (&pkg.abi_name, &pkg.abi_version) {
+                                if let Ok(version) = Version::parse(ver_str) {
+                                    available_abis.push(AbiProvider {
+                                        name: name.clone(),
+                                        version,
+                                        arch: host_arch(),
+                                    });
+                                }
+                            }
+                            installed_pkgs.push(pkg);
+                        }
+                    }
+                    let candidates: Vec<PackageCandidate> = catalog
+                        .packages
+                        .iter()
+                        .filter_map(|p| {
+                            let version = Version::parse(&p.entry.version).ok()?;
+                            let architectures = p
+                                .entry
+                                .architectures
+                                .iter()
+                                .filter_map(|s| Arch::parse(s).ok())
+                                .collect();
+                            let abi_requires = p
+                                .entry
+                                .abi_version
+                                .as_deref()
+                                .map(|ver| {
+                                    vec![AbiRequirement {
+                                        name: p
+                                            .entry
+                                            .abi
+                                            .clone()
+                                            .unwrap_or_else(|| "libdepot".to_string()),
+                                        version_req: semver::VersionReq::parse(ver)
+                                            .unwrap_or(semver::VersionReq::STAR),
+                                        arch: Some(host_arch()),
+                                    }]
+                                })
+                                .unwrap_or_default();
+                            Some(PackageCandidate {
+                                id: p.entry.id.clone(),
+                                version,
+                                repo_id: p.repo_id.clone(),
+                                repo_priority: p.repo_priority,
+                                architectures,
+                                abi_requires,
+                                provides: Vec::new(),
+                                replaces: Vec::new(),
+                                dependencies: Vec::new(),
+                                conflicts: Vec::new(),
+                            })
+                        })
+                        .collect();
+                    engine
+                        .plan_upgrade_all(&installed_pkgs, &candidates, &available_abis)?
+                        .into_iter()
+                        .map(|u| u.package_id)
+                        .collect()
+                }
+            };
+            for pkg_id in planned_targets {
                 let Some(installed) = engine.get_installed(&pkg_id)? else {
                     bail!("package '{pkg_id}' is not installed");
                 };
