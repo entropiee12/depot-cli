@@ -116,6 +116,15 @@ enum Commands {
     },
     /// Clear cached repository metadata and temporary files inside --root.
     Clean,
+    /// Remove orphaned auto-installed packages no longer required by explicit or held packages.
+    Autoremove {
+        /// Optional override for configuration file handling.
+        #[arg(long, value_enum)]
+        config_policy: Option<PolicyArg>,
+        /// Show planned removals without modifying state or files.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Generate shell completion scripts for bash, zsh, or fish.
     Completions {
         /// Target shell.
@@ -225,22 +234,6 @@ fn host_arch() -> Arch {
     } else {
         Arch::X86_64
     }
-}
-
-fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            total += dir_size_bytes(&path);
-        } else if let Ok(meta) = path.metadata() {
-            total += meta.len();
-        }
-    }
-    total
 }
 
 fn state_dir(root: &Path) -> PathBuf {
@@ -1019,12 +1012,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Clean => {
-            let cache_dir = state_dir(root).join("cache");
-            let bytes_reclaimed = dir_size_bytes(&cache_dir);
-            if cache_dir.exists() {
-                fs::remove_dir_all(&cache_dir)
-                    .with_context(|| format!("failed to remove {}", cache_dir.display()))?;
-            }
+            let engine = EngineHandle::open(root, host_arch())?;
+            let bytes_reclaimed = engine.clean_cache()?;
             if cli.json {
                 println!(
                     "{}",
@@ -1035,6 +1024,56 @@ fn run(cli: Cli) -> Result<()> {
                 );
             } else {
                 println!("Cleaned cache ({bytes_reclaimed} bytes reclaimed).");
+            }
+            Ok(())
+        }
+        Commands::Autoremove {
+            config_policy,
+            dry_run,
+        } => {
+            let mut engine = EngineHandle::open(root, host_arch())?;
+            let orphans = engine.plan_autoremove()?;
+            if dry_run {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dry_run": true,
+                            "action": "autoremove",
+                            "packages": orphans,
+                        })
+                    );
+                } else if orphans.is_empty() {
+                    println!("No orphaned packages to autoremove.");
+                } else {
+                    for pkg_id in &orphans {
+                        println!("Would autoremove {pkg_id}");
+                    }
+                }
+                return Ok(());
+            }
+            let override_policy = config_policy.map(Into::into);
+            let mut removed = Vec::new();
+            for pkg_id in orphans {
+                let summary = engine.remove(&pkg_id, override_policy)?;
+                removed.push(serde_json::json!({
+                    "package_id": summary.package_id,
+                    "tx_id": summary.tx_id,
+                    "preserved_configs": summary.preserved_configs,
+                }));
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&removed)?);
+            } else if removed.is_empty() {
+                println!("No orphaned packages to autoremove.");
+            } else {
+                for item in &removed {
+                    println!(
+                        "Autoremoved {} (tx {})",
+                        item["package_id"].as_str().unwrap_or(""),
+                        item["tx_id"].as_str().unwrap_or(""),
+                    );
+                }
             }
             Ok(())
         }

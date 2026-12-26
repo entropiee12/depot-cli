@@ -942,7 +942,7 @@ fn wave1_dry_run_clean_completions_and_malformed_abi_rejection() {
         String::from_utf8_lossy(&clean_out.stderr)
     );
     assert!(String::from_utf8_lossy(&clean_out.stdout).contains("\"cleaned\":true"));
-    assert!(!cache_dir.exists());
+    assert!(!cache_dir.join("catalog.json").exists());
 
     // 4. completions generates non-empty bash/zsh/fish output.
     for shell in ["bash", "zsh", "fish"] {
@@ -996,4 +996,73 @@ fn wave1_dry_run_clean_completions_and_malformed_abi_rejection() {
         "stderr: {}",
         String::from_utf8_lossy(&bad_update.stderr)
     );
+}
+
+#[test]
+fn wave2_autoremove_skips_explicit_and_held_and_removes_orphans() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+
+    let mk_pkg = |id: &str, file: &str| PackagePayload {
+        id: id.to_string(),
+        name: id.to_string(),
+        version: "1.0.0".to_string(),
+        primary_category: "libraries".to_string(),
+        tags: Vec::new(),
+        repo_id: "local".to_string(),
+        abi_name: None,
+        abi_version: None,
+        files: vec![PackageFileEntry {
+            rel_path: file.to_string(),
+            contents: b"data".to_vec(),
+            is_config: false,
+            config_policy: None,
+        }],
+    };
+
+    {
+        let mut mgr = TransactionManager::open(&root).unwrap();
+        mgr.install(&mk_pkg("org.example.explicit", "bin/explicit"))
+            .unwrap();
+        mgr.install(&mk_pkg("org.example.held-orphan", "bin/held-orphan"))
+            .unwrap();
+        mgr.install(&mk_pkg("org.example.orphan", "bin/orphan"))
+            .unwrap();
+        // Mark held-orphan and orphan as auto-installed (explicit = false); keep explicit = true.
+        mgr.db().set_explicit("org.example.explicit", true).unwrap();
+        mgr.db()
+            .set_explicit("org.example.held-orphan", false)
+            .unwrap();
+        mgr.db().set_explicit("org.example.orphan", false).unwrap();
+        mgr.db()
+            .hold_package("org.example.held-orphan", Some("pinned"))
+            .unwrap();
+    }
+
+    // 1. autoremove --dry-run reports only org.example.orphan without removing anything.
+    let dry = depot_cmd(&root, &["--json", "autoremove", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("org.example.orphan"), "got: {dry_out}");
+    assert!(!dry_out.contains("org.example.explicit"), "got: {dry_out}");
+    assert!(
+        !dry_out.contains("org.example.held-orphan"),
+        "got: {dry_out}"
+    );
+    assert!(root.join("bin/orphan").exists());
+
+    // 2. autoremove removes ONLY org.example.orphan.
+    let run = depot_cmd(&root, &["--json", "autoremove"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!root.join("bin/orphan").exists());
+    assert!(root.join("bin/explicit").exists());
+    assert!(root.join("bin/held-orphan").exists());
 }
