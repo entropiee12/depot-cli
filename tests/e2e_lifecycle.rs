@@ -1066,3 +1066,77 @@ fn wave2_autoremove_skips_explicit_and_held_and_removes_orphans() {
     assert!(root.join("bin/explicit").exists());
     assert!(root.join("bin/held-orphan").exists());
 }
+
+#[test]
+fn wave4_info_displays_rich_metadata_and_helpful_errors() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let idx = serde_json::json!({
+        "schema": 1,
+        "packages": [{
+            "id": "org.example.rich",
+            "name": "Rich App",
+            "version": "1.2.3",
+            "description": "App with rich metadata",
+            "filename": "org.example.rich-1.2.3.dpk",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "size_bytes": 123,
+            "license": "Apache-2.0",
+            "category": "productivity",
+            "tags": ["notes", "fast"],
+            "authors": ["Example Author"],
+            "homepage": "https://example.org/rich",
+            "icon": "https://example.org/rich/icon.png",
+            "screenshots": ["https://example.org/rich/shot1.png"],
+            "changelog": "1.2.3: Faster search."
+        }]
+    });
+    fs::write(
+        repo_dir.join("index.json"),
+        serde_json::to_string_pretty(&idx).unwrap(),
+    )
+    .unwrap();
+    assert!(depot_cmd(
+        &root,
+        &[
+            "repo",
+            "add",
+            "rich",
+            Url::from_directory_path(&repo_dir).unwrap().as_str(),
+        ],
+    )
+    .status
+    .success());
+    assert!(depot_cmd(&root, &["update"]).status.success());
+
+    let info = depot_cmd(&root, &["info", "org.example.rich"]);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let out = String::from_utf8_lossy(&info.stdout);
+    for expected in [
+        "License: Apache-2.0",
+        "Category: productivity",
+        "Tags: notes, fast",
+        "Authors: Example Author",
+        "Homepage: https://example.org/rich",
+        "Icon: https://example.org/rich/icon.png",
+        "Screenshots: https://example.org/rich/shot1.png",
+        "Changelog: 1.2.3: Faster search.",
+    ] {
+        assert!(out.contains(expected), "missing '{expected}' in:\n{out}");
+    }
+
+    let missing_info = depot_cmd(&root, &["info", "org.example.nope"]);
+    assert!(!missing_info.status.success());
+    assert!(String::from_utf8_lossy(&missing_info.stderr).contains("depot search"));
+
+    let missing_install = depot_cmd(&root, &["install", "org.example.nope"]);
+    assert!(!missing_install.status.success());
+    assert!(String::from_utf8_lossy(&missing_install.stderr).contains("depot update"));
+}

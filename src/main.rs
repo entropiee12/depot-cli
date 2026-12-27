@@ -208,6 +208,18 @@ struct RepoIndexEntry {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    screenshots: Vec<String>,
+    #[serde(default)]
+    changelog: Option<String>,
+    #[serde(default)]
     abi: Option<String>,
     #[serde(default)]
     abi_version: Option<String>,
@@ -725,7 +737,10 @@ fn run(cli: Cli) -> Result<()> {
             let catalog = load_catalog(root)?;
             let available = select_best_cached(&catalog, &id);
             if installed.is_none() && available.is_none() {
-                bail!("package '{id}' not found (installed or in cached repositories)");
+                bail!(
+                    "package '{id}' not found (installed or in cached repositories). \
+                     Try 'depot update' to refresh metadata or 'depot search {id}'."
+                );
             }
             if cli.json {
                 let payload = serde_json::json!({
@@ -755,6 +770,30 @@ fn run(cli: Cli) -> Result<()> {
                 if let Some(a) = available {
                     println!("Available: {} (from {})", a.entry.version, a.repo_id);
                     println!("Description: {}", a.entry.description);
+                    if let Some(license) = &a.entry.license {
+                        println!("License: {license}");
+                    }
+                    if let Some(cat) = &a.entry.category {
+                        println!("Category: {cat}");
+                    }
+                    if !a.entry.tags.is_empty() {
+                        println!("Tags: {}", a.entry.tags.join(", "));
+                    }
+                    if !a.entry.authors.is_empty() {
+                        println!("Authors: {}", a.entry.authors.join(", "));
+                    }
+                    if let Some(homepage) = &a.entry.homepage {
+                        println!("Homepage: {homepage}");
+                    }
+                    if let Some(icon) = &a.entry.icon {
+                        println!("Icon: {icon}");
+                    }
+                    if !a.entry.screenshots.is_empty() {
+                        println!("Screenshots: {}", a.entry.screenshots.join(", "));
+                    }
+                    if let Some(changelog) = &a.entry.changelog {
+                        println!("Changelog: {changelog}");
+                    }
                     println!("SHA-256: {}", a.entry.sha256);
                 }
             }
@@ -768,7 +807,10 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 let catalog = load_catalog(root)?;
                 let pkg = select_best_cached(&catalog, &target).with_context(|| {
-                    format!("package '{target}' not found in cached repositories")
+                    format!(
+                        "package '{target}' not found in cached repositories. \
+                         Try 'depot repo list' or 'depot update' first."
+                    )
                 })?;
                 let dpk_path = resolve_cached_dpk_path(pkg)?;
                 load_dpk_payload(&dpk_path, &pkg.repo_id)?
