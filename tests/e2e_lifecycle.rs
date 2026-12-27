@@ -1140,3 +1140,86 @@ fn wave4_info_displays_rich_metadata_and_helpful_errors() {
     assert!(!missing_install.status.success());
     assert!(String::from_utf8_lossy(&missing_install.stderr).contains("depot update"));
 }
+
+#[test]
+fn wave5_history_files_owns_depends_and_version_commands() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("root");
+
+    let mk_pkg = |id: &str, file: &str| PackagePayload {
+        id: id.to_string(),
+        name: id.to_string(),
+        version: "1.0.0".to_string(),
+        primary_category: "utilities".to_string(),
+        tags: Vec::new(),
+        repo_id: "local".to_string(),
+        abi_name: None,
+        abi_version: None,
+        files: vec![PackageFileEntry {
+            rel_path: file.to_string(),
+            contents: b"ok".to_vec(),
+            is_config: false,
+            config_policy: None,
+        }],
+    };
+
+    {
+        let mut mgr = TransactionManager::open(&root).unwrap();
+        mgr.install(&mk_pkg("org.example.lib", "lib/libx.so"))
+            .unwrap();
+        mgr.install(&mk_pkg("org.example.app", "bin/app")).unwrap();
+        let mut db = depot_engine::db::PackageDb::open(&root.join(".depot/state.db")).unwrap();
+        db.record_dependencies("org.example.app", &["org.example.lib".to_string()])
+            .unwrap();
+    }
+
+    // 1. history
+    let hist = depot_cmd(&root, &["--json", "history"]);
+    assert!(
+        hist.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hist.stderr)
+    );
+    let hist_out = String::from_utf8_lossy(&hist.stdout);
+    assert!(hist_out.contains("org.example.app"), "got: {hist_out}");
+
+    // 2. files
+    let files = depot_cmd(&root, &["--json", "files", "org.example.app"]);
+    assert!(
+        files.status.success(),
+        "{}",
+        String::from_utf8_lossy(&files.stderr)
+    );
+    assert!(String::from_utf8_lossy(&files.stdout).contains("bin/app"));
+
+    // 3. owns (owned -> 0, unowned -> non-zero)
+    let owns = depot_cmd(&root, &["--json", "owns", "bin/app"]);
+    assert!(
+        owns.status.success(),
+        "{}",
+        String::from_utf8_lossy(&owns.stderr)
+    );
+    assert!(String::from_utf8_lossy(&owns.stdout).contains("org.example.app"));
+    let unowned = depot_cmd(&root, &["owns", "bin/nope"]);
+    assert!(!unowned.status.success());
+
+    // 4. depends
+    let deps = depot_cmd(&root, &["--json", "depends", "org.example.app"]);
+    assert!(
+        deps.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deps.stderr)
+    );
+    assert!(String::from_utf8_lossy(&deps.stdout).contains("org.example.lib"));
+
+    // 5. version
+    let ver = depot_cmd(&root, &["--json", "version"]);
+    assert!(
+        ver.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_out.contains("depot_cli"), "got: {ver_out}");
+    assert!(ver_out.contains("libdepot_abi"), "got: {ver_out}");
+}

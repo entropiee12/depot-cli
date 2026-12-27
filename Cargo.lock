@@ -363,6 +363,7 @@ dependencies = [
  "depot-core",
  "depot-engine",
  "depot-sdk",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",
