@@ -644,6 +644,17 @@ fn run(cli: Cli) -> Result<()> {
                         sha256: Some(entry.sha256.clone()),
                         architectures: arches,
                         abi_requires,
+                        description: Some(entry.description.clone()),
+                        author: (!entry.authors.is_empty()).then(|| entry.authors.join(", ")),
+                        license: entry.license.clone(),
+                        homepage: entry.homepage.clone(),
+                        source_code: None,
+                        icon: entry.icon.clone(),
+                        screenshots: entry.screenshots.clone(),
+                        changelog: entry.changelog.clone(),
+                        added_ms: None,
+                        last_updated_ms: None,
+                        min_sdk_version: None,
                     });
                     raw_entries.insert(
                         (repo.id.clone(), entry.id.clone(), entry.version.clone()),
