@@ -15,14 +15,15 @@ use depot_core::digest::verify_sha256_reader;
 use depot_core::manifest::Manifest;
 use depot_engine::abi::{AbiProvider, AbiRequirement, Arch};
 use depot_engine::db::{ConfigPolicy, InstalledPackage};
-use depot_engine::ffi::EngineHandle;
+use depot_engine::ffi::{EngineHandle, LIBDEPOT_ABI_VERSION};
 use depot_engine::repo::{
     merge_indexes_by_priority, select_preferred_index, RepoCandidate, RepoConfig,
     RepoIndex as EngineRepoIndex, RepoIndexEntry as EngineRepoIndexEntry, RepoSet,
 };
 use depot_engine::resolver::PackageCandidate;
 use depot_engine::trust::{compute_sha256, validate_repo_url, VerifiedRepository};
-use depot_engine::tx::{PackageFileEntry, PackagePayload};
+use depot_engine::tx::{PackageFileEntry, PackagePayload, TransactionManager};
+use rusqlite::{params, Connection, OpenFlags};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -125,6 +126,25 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show transaction journal history from SQLite.
+    History,
+    /// List files exclusively owned by an installed package.
+    Files {
+        /// Installed package identifier.
+        id: String,
+    },
+    /// Print the installed package that owns a relative file path.
+    Owns {
+        /// Relative file path inside --root (e.g. bin/tool).
+        path: String,
+    },
+    /// List recorded dependencies for an installed package.
+    Depends {
+        /// Installed package identifier.
+        id: String,
+    },
+    /// Print depot-cli and libdepot ABI versions.
+    Version,
     /// Generate shell completion scripts for bash, zsh, or fish.
     Completions {
         /// Target shell.
@@ -1127,6 +1147,135 @@ fn run(cli: Cli) -> Result<()> {
                         item["tx_id"].as_str().unwrap_or(""),
                     );
                 }
+            }
+            Ok(())
+        }
+        Commands::History => {
+            let _engine = EngineHandle::open(root, host_arch())?;
+            let db_path = state_dir(root).join("state.db");
+            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, package_id, from_version, to_version, state, started_at, updated_at
+                 FROM transactions ORDER BY started_at DESC, id DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "kind": row.get::<_, String>(1)?,
+                        "package_id": row.get::<_, String>(2)?,
+                        "from_version": row.get::<_, Option<String>>(3)?,
+                        "to_version": row.get::<_, Option<String>>(4)?,
+                        "state": row.get::<_, String>(5)?,
+                        "started_at": row.get::<_, String>(6)?,
+                        "updated_at": row.get::<_, String>(7)?,
+                    }))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("No transactions recorded.");
+            } else {
+                for r in &rows {
+                    println!(
+                        "{} {} {} [{}] {}",
+                        r["started_at"].as_str().unwrap_or(""),
+                        r["kind"].as_str().unwrap_or(""),
+                        r["package_id"].as_str().unwrap_or(""),
+                        r["state"].as_str().unwrap_or(""),
+                        r["id"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Files { id } => {
+            let engine = EngineHandle::open(root, host_arch())?;
+            let Some(pkg) = engine.get_installed(&id)? else {
+                bail!("package '{id}' is not installed. Try 'depot list'.");
+            };
+            let paths: Vec<&str> = pkg.files.iter().map(|f| f.path.as_str()).collect();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "package_id": pkg.id,
+                        "version": pkg.version,
+                        "files": paths,
+                    }))?
+                );
+            } else {
+                for p in paths {
+                    println!("{p}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Owns { path } => {
+            let rel = path.trim_start_matches('/').replace('\\', "/");
+            let mgr = TransactionManager::open(root)?;
+            let Some(owner) = mgr.db().file_owner(&rel)? else {
+                bail!("no installed package owns '{rel}'");
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": rel,
+                        "owner": owner,
+                    })
+                );
+            } else {
+                println!("{rel} is owned by {owner}");
+            }
+            Ok(())
+        }
+        Commands::Depends { id } => {
+            let engine = EngineHandle::open(root, host_arch())?;
+            if engine.get_installed(&id)?.is_none() {
+                bail!("package '{id}' is not installed. Try 'depot list'.");
+            }
+            let db_path = state_dir(root).join("state.db");
+            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            let mut stmt = conn.prepare(
+                "SELECT depends_on_id FROM package_dependencies WHERE package_id = ?1 ORDER BY depends_on_id",
+            )?;
+            let deps = stmt
+                .query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "package_id": id,
+                        "dependencies": deps,
+                    }))?
+                );
+            } else if deps.is_empty() {
+                println!("{id} has no recorded dependencies.");
+            } else {
+                for d in deps {
+                    println!("{d}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Version => {
+            let cli_ver = env!("CARGO_PKG_VERSION");
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "depot_cli": cli_ver,
+                        "libdepot_abi": LIBDEPOT_ABI_VERSION,
+                    })
+                );
+            } else {
+                println!("depot-cli {cli_ver}");
+                println!("libdepot ABI {LIBDEPOT_ABI_VERSION}");
             }
             Ok(())
         }
